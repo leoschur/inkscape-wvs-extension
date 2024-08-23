@@ -1,0 +1,37 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<inkscape-extension xmlns="http://www.inkscape.org/namespace/inkscape/extension">
+  <name>Weighted Stippling</name>
+  <id>org.inkscape.template.weighted_stippling_extension</id>
+  <!-- <dependency type="file" location="inx">voronoi.py</dependency> -->
+  <param name="tab" type="notebook">
+    <page name="Options" gui-text="Options">
+      <label appearance="header">Weighted Stippling</label>
+      <param name="selected_only" type="bool" gui-text="Selected Only">true</param>
+      <param name="use_color" type="bool" gui-text="Use color">false</param>
+      <param name="size_option" type="optiongroup" appearance="combo" gui-text="Stipple Size Method">
+        <option value="fix">Use Custom Radius</option>
+        <option value="infer">Infer Size</option>
+      </param>
+      <param name="r" type="float" precision="3" min="0" max="10" gui-text="Stipple Radius">1.000</param>
+      <param name="num_points" type="int" min="2" max="100000" appearance="full" gui-text="Resolution (Num of Points)">100</param>
+      <param name="iterations" type="int" min="0" max="100" appearance="full" gui-text="Number of iterations">10</param>
+      <label appearance="header">Threshold</label>
+      <param name="threshold" type="color" gui-text="Stipple Threshold">0xcccccc1a</param>
+    </page>
+    <page name="Help" gui-text="Help">
+      <label xml:space="preserve">Generate a weighted stippling pattern, after Adrian Secord 2002. The pattern will be generated based on linked or embedded images.
+      
+      TODO explain options</label>
+    </page>
+  </param>
+
+  <!--object-type>path</object-type-->
+  <effect>
+    <effects-menu>
+      <submenu name="Images"/>
+    </effects-menu>
+  </effect>
+  <script>
+    <command location="inx" interpreter="python">weighted_stippling_extension.py</command>
+  </script>
+</inkscape-extension>
