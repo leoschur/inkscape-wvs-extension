@@ -28,10 +28,11 @@ import urllib.request as urllib
 import urllib.parse as urlparse
 import inkex
 import numpy as np
-from foronoi import Voronoi, Polygon, Point
+from rasterisation import raster_polygon
 from foronoi.graph import Vertex, HalfEdge
 from inkex.localization import inkex_gettext as _
-from inkex.elements import Group, PathElement
+from inkex.elements import Group, PathElement, Polygon as SVGPolygon
+from foronoi import Voronoi, Polygon, Point
 # from inkex.colors import rgb_to_hsl
 from argparse import ArgumentParser
 from PIL import Image, PyAccess
@@ -88,18 +89,18 @@ class WeightedStippling(inkex.EffectExtension):
                 continue
             height_img, width_img = img.shape[0], img.shape[1]
 
-            # self.msg(f"Image {id}, Pixel 1,1:\n {px[1,1]}, Format: {data_format}\n")
-            # self.msg(f"min_alpha {min_alpha * 255}\n")
+            def cvt_svgpos_to_imgpos(pos):
+                ''' shape of input must be [[x0..xn],[y0..yn]] '''
+                return np.rint(np.vstack((
+                    pos[0] / width_svg * (width_img - .5),
+                    pos[1] / height_svg * (height_img - .5)))).astype(int)
 
-            for i in range(10):
-                self.msg(f"Px[{i},{i}] {img[i,i]}\n")
-
-            ''' shape of input must be [[x0..xn],[y0..yn]] '''
-            def cvt_svgpos_to_imgpos(pos): return np.rint(np.vstack((
-                pos[0] / width_svg * (width_img - .5),
-                pos[1] / height_svg * (height_img - .5)))).astype(int)
-
-            def cvt_imgpos_to_svgpos(pos): return
+            def cvt_imgpos_to_svgpos(pos):
+                ''' shape of input must be [[y0,x0],..,[yn,xn]] '''
+                return np.vstack((
+                    pos[:, 1] / width_img * width_svg,
+                    pos[:, 0] / height_img * height_svg,
+                )).T
 
             # TODO option to select shape to use instead of only circle
             # TODO create stippling
@@ -107,43 +108,38 @@ class WeightedStippling(inkex.EffectExtension):
                 f"Stippling {id}",
                 id=f"{id}-stippling",
                 transform=f"translate({x_pos_svg},{y_pos_svg})")
-            points = np.random.rand(2, self.options.num_points)
-            # FIXME PROBLEM svg-space (width, height) != image-space (pixel-width, pixel-height)
-            points[0] *= width_svg
-            points[1] *= height_svg
 
-            # filter points for alpha of corresponding pixel
-            min_alpha255 = min_alpha * 255
-            px_points = cvt_svgpos_to_imgpos(points)
-            mask = min_alpha255 < img[px_points[1], px_points[0], 3]
-            points = points.T[mask].T
-            if len(points) == 0:
-                # TODO fill and filter points until targeted number of points is met
+            # generate initial points
+            rng = np.random.default_rng()  # TODO allow seed as option
+            valid_pixels = np.argwhere((min_alpha * 255) < img[:, :, 3])
+            if len(valid_pixels) == 0:
+                self.msg(
+                    f"NO valid pixels in \"{id}\" to place points.\
+                    Try lowering alpha threshold")
                 continue
+            samples_indices = rng.choice(
+                len(valid_pixels),
+                self.options.num_points,
+                replace=True)
+            points = cvt_imgpos_to_svgpos(valid_pixels[samples_indices])
+            points += rng.random(points.shape, dtype=float)
+            # px_points = cvt_svgpos_to_imgpos(points.T)
 
             # Voronoi
             bb = Polygon(
-                [(0, 0), (width_svg, 0), (width_svg, height_svg), (0, height_svg)])
+                [(0., 0.), (width_svg, 0.), (width_svg, height_svg), (0., height_svg)])
 
             vor = Voronoi(bb)
-            vor.create_diagram(points=points.T)
+            vor.create_diagram(points)
             edges: List[HalfEdge] = vor.edges
             vertices = vor.vertices
+            # order from points is maintained
             sites: List[Point] = vor.sites
-            # draw cirlce (https://stackoverflow.com/a/10477334/13590313)
-            # M x,y
-            # m -r,0
-            # a r,r 0 1 0 (2r),0 r,r 0 1 0 -(2r),0
-            #
 
             # sites to dot of size area * 0.01
             p = g.add(PathElement(
                 id="voronoi-site-points",
                 d=self.sites_to_path(sites, self.options.r)))
-
-            # debugstr = " ".join(
-            #     map(lambda b: f"{b.origin}", sites[0].borders()))
-            # self.msg(f"Debug\n\n{debugstr}\n{sites[1].borders()}")
 
             # for site in sites:
             #     p = g.add(PathElement(
@@ -156,11 +152,20 @@ class WeightedStippling(inkex.EffectExtension):
             #         "stroke-linejoin": "round",
             #     }
 
+            # polies = [self.site_to_polygon(s) for s in sites]
+
+            # test = [self.polygon_to_pathelement(
+            #     * self.site_to_polygon(s)) for s in sites]
+            # test_group = Group.new("testgroup")
+            # for t in test:
+            #     test_group.add(t)
+            # g.add(test_group)
+
             # voronoi edges (not doubled)
-            p = g.add(PathElement(
-                id="voronoi-edges",
-                style="stroke:#000000;stroke-opacity:1;stroke-width:0.3;",
-                d=self.edges_to_path(edges)))
+            # p = g.add(PathElement(
+            #     id="voronoi-edges",
+            #     style="stroke:#000000;stroke-opacity:1;stroke-width:0.3;",
+            #     d=self.edges_to_path(edges)))
 
             # p = g.add(PathElement(
             #     d=self.vertices_to_path(vertices, self.options.r)))
@@ -172,18 +177,6 @@ class WeightedStippling(inkex.EffectExtension):
             #     "stroke-linejoin": "round",
             # }
 
-            # FIXME the absolute M movement breaks translate of the parent group?
-            # points
-            # p = g.add(PathElement(d=" ".join(
-            #     [f"M {p[0]},{p[1]} m -{self.options.r},0 a {self.options.r},{self.options.r} 0,1 0 {2*self.options.r},0 {self.options.r},{self.options.r} 0,1 0 -{2*self.options.r},0" for p in points])))
-
-            # p.style = {
-            #     "stroke": "#000000",
-            #     "stroke-width": str(self.svg.to_dimensionless("0.005px")),
-            #     "fill": "#000000",
-            #     "stroke-linecap": "round",
-            #     "stroke-linejoin": "round",
-            # }
             elem.addnext(g)
 
     @staticmethod
@@ -266,8 +259,36 @@ class WeightedStippling(inkex.EffectExtension):
 
     @staticmethod
     def vertices_to_path(vertices: List[Vertex], r: float = 1):
-        return " ".join([f"M {p.x},{p.y} m -{r},0 a {r},{r} 0,1 0 {2*r},0 {r},{r} 0,1 0 -{2*r},0"
+        # draw cirlce (https://stackoverflow.com/a/10477334/13590313)
+        # M x,y
+        # m -r,0
+        # a r,r 0 1 0 (2r),0 r,r 0 1 0 -(2r),0
+        return " ".join([f"M {p.x},{p.y}\
+                          m -{r},0 a {r},{r} 0,1 0 {2*r},0 {r},{r} 0,1 0 -{2*r},0"
                          for p in vertices])
+
+    @staticmethod
+    def site_to_polygon(site: Point):
+        vertices = np.array([v.xy for v in site.vertices()])
+        # TODO check if order of vertices actually correspondes to edges
+        # edges = np.array([[b.origin, b.target] for b in site.borders()])
+        i0 = np.arange(vertices.shape[0])
+        i1 = np.roll(i0, -1)
+        edges = np.vstack((i0, i1)).T
+        # calculate center of mass
+        size = site.area()
+        e = vertices[edges]
+        # vertices[edges][:, 0] + vertices[edges][:, 1]
+        center = ((e[:, 0] + e[:, 1]) * np.atleast_2d(e[:, 0, 0]
+                  * e[:, 1, 1]-e[:, 1, 0]*e[:, 0, 1]).T).sum(axis=0) / (6 * size)
+        return (vertices, edges, center, size)
+
+    @staticmethod
+    def polygon_to_pathelement(vertices, edges, center, size):
+        return SVGPolygon(
+            id=str(np.around(center, 2)),
+            fill=f"#AA99{hex(255 - int(np.round(255. * 2. * np.arctan(size * 0.25) / np.pi)))[2:]}",
+            points=" ".join([f"{v[0]},{v[1]}" for v in vertices]))
 
     @staticmethod
     def sites_to_path(sites: List[Point], r: float = 1):
