@@ -23,6 +23,7 @@ Description of this extension
 
 # import image_embed, image_extract, image_attributes
 import os
+from time import perf_counter
 from typing import Iterable, List
 import urllib.request as urllib
 import urllib.parse as urlparse
@@ -33,7 +34,6 @@ from foronoi.graph import Vertex, HalfEdge
 from inkex.localization import inkex_gettext as _
 from inkex.elements import Group, PathElement, Polygon as SVGPolygon
 from foronoi import Voronoi, Polygon, Point
-# from inkex.colors import rgb_to_hsl
 from argparse import ArgumentParser
 from PIL import Image, PyAccess
 from base64 import decodebytes
@@ -90,27 +90,25 @@ class WeightedStippling(inkex.EffectExtension):
             height_img, width_img = img.shape[0], img.shape[1]
 
             def cvt_svgpos_to_imgpos(pos):
-                ''' shape of input must be [[x0..xn],[y0..yn]] '''
-                return np.rint(np.vstack((
-                    pos[0] / width_svg * (width_img - .5),
-                    pos[1] / height_svg * (height_img - .5)))).astype(int)
+                ''' shape of input must be [[x0,y0]..[xn,yn]] '''
+                return np.vstack((
+                    pos[:, 0] / width_svg * width_img,
+                    pos[:, 1] / height_svg * height_img)).T
 
             def cvt_imgpos_to_svgpos(pos):
-                ''' shape of input must be [[y0,x0],..,[yn,xn]] '''
+                ''' shape of input must be [[y0,x0]..[yn,xn]] '''
                 return np.vstack((
                     pos[:, 1] / width_img * width_svg,
                     pos[:, 0] / height_img * height_svg,
                 )).T
 
-            # TODO option to select shape to use instead of only circle
-            # TODO create stippling
             g = Group.new(
-                f"Stippling {id}",
-                id=f"{id}-stippling",
+                f"Stippling {id} Iter{self.options.iterations}",
+                id=f"{id}-stippling-level{self.options.iterations}",
                 transform=f"translate({x_pos_svg},{y_pos_svg})")
 
             # generate initial points
-            rng = np.random.default_rng()  # TODO allow seed as option
+            rng = np.random.default_rng(seed=1337)  # TODO allow seed as option
             valid_pixels = np.argwhere((min_alpha * 255) < img[:, :, 3])
             if len(valid_pixels) == 0:
                 self.msg(
@@ -121,25 +119,93 @@ class WeightedStippling(inkex.EffectExtension):
                 len(valid_pixels),
                 self.options.num_points,
                 replace=True)
-            points = cvt_imgpos_to_svgpos(valid_pixels[samples_indices])
+            points = valid_pixels[samples_indices].astype(float)
             points += rng.random(points.shape, dtype=float)
+            points = cvt_imgpos_to_svgpos(points)
             # px_points = cvt_svgpos_to_imgpos(points.T)
 
-            # Voronoi
-            bb = Polygon(
-                [(0., 0.), (width_svg, 0.), (width_svg, height_svg), (0., height_svg)])
+            # calculate relaxation
+            for i in range(self.options.iterations):
+                self.msg(f"Iteration {i}")
+                # Voronoi
+                vor = Voronoi(
+                    Polygon([
+                        (0., 0.),
+                        (width_svg, 0.),
+                        (width_svg, height_svg),
+                        (0., height_svg)]))
+                time_voronoi_start = perf_counter()
+                vor.create_diagram(points)
+                time_voronoi_end = perf_counter()
+                self.msg(
+                    f"Voronoi calculated in: {time_voronoi_end - time_voronoi_start:8.5f}s")
+                # order from points is maintained
+                sites: List[Point] = vor.sites
 
-            vor = Voronoi(bb)
-            vor.create_diagram(points)
-            edges: List[HalfEdge] = vor.edges
-            vertices = vor.vertices
-            # order from points is maintained
-            sites: List[Point] = vor.sites
+                polies = [self.site_to_polygon(s) for s in sites]
+
+                for i, (vertices, edges, center, size) in enumerate(polies):
+                    vertices_img = cvt_svgpos_to_imgpos(vertices)
+                    min_xy = np.floor(vertices_img.min(axis=0)).astype(int)
+                    max_xy = np.ceil(vertices_img.max(axis=0)).astype(int)
+                    # debug_shape = max_yx - min_yx
+                    # slice the brightness of the image
+                    img_slice = img[min_xy[1]:max_xy[1],
+                                    min_xy[0]:max_xy[0],
+                                    2].copy()  # (HSVA) value cannel
+                    if (img_slice.size == 0):
+                        # centroid as fallback
+                        points[i] = center
+                        continue
+                    img_slice = 1. - img_slice / 255
+                    # correct for alpha
+                    img_slice *= img[min_xy[1]:max_xy[1],
+                                     min_xy[0]:max_xy[0],
+                                     3] / 255
+
+                    # raster polygon to account properly for pixel contribution
+                    # [0..1] no overlap - full overlap
+                    overlap_weights = raster_polygon(
+                        vertices_img, edges, self.msg)
+                    if overlap_weights.shape != img_slice.shape:
+                        self.msg(
+                            f"Shapes of poly do not match\n{overlap_weights.shape}\n{img_slice.shape}")
+                    weights = overlap_weights * img_slice
+
+                    # weights = img_slice
+                    total_weight = weights.sum()
+                    if (total_weight == 0):
+                        points[i] = center
+                        continue
+                    row_column_weighted = (np.indices(
+                        img_slice.shape) + 0.5) * weights
+                    row_idx = row_column_weighted[0].sum(
+                    ) / total_weight + min_xy[1]
+                    y_pos = row_idx / height_img * height_svg
+                    col_idx = row_column_weighted[1].sum(
+                    ) / total_weight + min_xy[0]
+                    x_pos = col_idx / width_img * width_svg
+                    points[i] = [x_pos, y_pos]
+
+                # this applies the center of the voronoi cells as next point
+                # spreading out all points (Lyoid's relaxation)
+                # points = np.stack([p[2] for p in polies], axis=0)
+
+            p = g.add(PathElement(
+                id="points", d=self.points_to_path(points, self.options.r)))
+
+            # --- alternative visualisations ---
 
             # sites to dot of size area * 0.01
-            p = g.add(PathElement(
-                id="voronoi-site-points",
-                d=self.sites_to_path(sites, self.options.r)))
+            # p = g.add(PathElement(
+            #     id="voronoi-site-points",
+            #     d=self.sites_to_path(sites, self.options.r)))
+
+            # test = [self.polygon_to_pathelement(* p) for p in polies]
+            # test_group = Group.new("testgroup")
+            # for t in test:
+            #     test_group.add(t)
+            # g.add(test_group)
 
             # for site in sites:
             #     p = g.add(PathElement(
@@ -151,15 +217,6 @@ class WeightedStippling(inkex.EffectExtension):
             #         "stroke-linecap": "round",
             #         "stroke-linejoin": "round",
             #     }
-
-            # polies = [self.site_to_polygon(s) for s in sites]
-
-            # test = [self.polygon_to_pathelement(
-            #     * self.site_to_polygon(s)) for s in sites]
-            # test_group = Group.new("testgroup")
-            # for t in test:
-            #     test_group.add(t)
-            # g.add(test_group)
 
             # voronoi edges (not doubled)
             # p = g.add(PathElement(
@@ -179,7 +236,7 @@ class WeightedStippling(inkex.EffectExtension):
 
             elem.addnext(g)
 
-    @staticmethod
+    @ staticmethod
     def mime_to_format(mime):
         """Return a file extension (incl. leading dot) based on the mime type"""
         # Most extensions are automatic (i.e. extension is same as minor part of mime type)
@@ -257,7 +314,7 @@ class WeightedStippling(inkex.EffectExtension):
         self.msg(f"Numpy Image {img_np.shape}")
         return img_np, data_format
 
-    @staticmethod
+    @ staticmethod
     def vertices_to_path(vertices: List[Vertex], r: float = 1):
         # draw cirlce (https://stackoverflow.com/a/10477334/13590313)
         # M x,y
@@ -267,36 +324,39 @@ class WeightedStippling(inkex.EffectExtension):
                           m -{r},0 a {r},{r} 0,1 0 {2*r},0 {r},{r} 0,1 0 -{2*r},0"
                          for p in vertices])
 
-    @staticmethod
+    @ staticmethod
     def site_to_polygon(site: Point):
         vertices = np.array([v.xy for v in site.vertices()])
-        # TODO check if order of vertices actually correspondes to edges
-        # edges = np.array([[b.origin, b.target] for b in site.borders()])
-        i0 = np.arange(vertices.shape[0])
+        # fixup potentially negative values caused by foronoi library
+        vertices[np.isclose(vertices, 0)] = 0
+        i0 = np.arange(len(vertices))
         i1 = np.roll(i0, -1)
-        edges = np.vstack((i0, i1)).T
-        # calculate center of mass
-        size = site.area()
+        edges = np.vstack((i1, i0)).T
         e = vertices[edges]
-        # vertices[edges][:, 0] + vertices[edges][:, 1]
-        center = ((e[:, 0] + e[:, 1]) * np.atleast_2d(e[:, 0, 0]
-                  * e[:, 1, 1]-e[:, 1, 0]*e[:, 0, 1]).T).sum(axis=0) / (6 * size)
-        return (vertices, edges, center, size)
+        # calculate center of mass
+        cross = np.atleast_2d(np.cross(e[:, 0], e[:, 1])).T
+        size = cross.sum() / 2
+        center = ((e[:, 0] + e[:, 1]) * cross).sum(axis=0) / (6. * size)
+        return (vertices, edges[:, ::-1], center, size)
 
-    @staticmethod
+    @ staticmethod
     def polygon_to_pathelement(vertices, edges, center, size):
         return SVGPolygon(
             id=str(np.around(center, 2)),
-            fill=f"#AA99{hex(255 - int(np.round(255. * 2. * np.arctan(size * 0.25) / np.pi)))[2:]}",
+            stroke=f"#AA99{hex(255 - int(np.round(255. * 2. * np.arctan(size * 0.25) / np.pi)))[2:]}F",
             points=" ".join([f"{v[0]},{v[1]}" for v in vertices]))
 
-    @staticmethod
+    @ staticmethod
     def sites_to_path(sites: List[Point], r: float = 1):
         arr = [(s.xy, s.area() * 0.01) for s in sites]
         return " ".join([f"M {a[0][0]},{a[0][1]} m -{a[1]},0 a {a[1]},{a[1]} 0,1 0 {2*a[1]},0 {a[1]},{a[1]} 0,1 0 -{2*a[1]},0"
                          for a in arr])
 
-    @staticmethod
+    @ staticmethod
+    def points_to_path(points, r: float = 0.5):
+        return " ".join([f"M {p[0]},{p[1]} m -{r},0 a {r},{r} 0,1 0 {2*r},0 {r},{r} 0,1 0 -{2*r},0" for p in points])
+
+    @ staticmethod
     def site_to_path(site: Point, r: float = 1):
         e: HalfEdge | None = site.first_edge
         if e == None:
@@ -310,7 +370,7 @@ class WeightedStippling(inkex.EffectExtension):
             return ""
         return p
 
-    @staticmethod
+    @ staticmethod
     def edges_to_path(edges: List[HalfEdge]):
         return " ".join([f"M {e.origin.x},{e.origin.y} L {e.target.x},{e.target.y}" for e in edges])
 
